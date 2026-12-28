@@ -230,6 +230,7 @@ fn valid_oid(value: &str) -> bool {
 pub struct ReportStatus {
     outer: PktLineParser,
     inner: PktLineParser,
+    advertisement: Option<Vec<u8>>,
     saw_report: bool,
     unpack_failed: bool,
     unpack_error: Option<String>,
@@ -244,8 +245,63 @@ impl ReportStatus {
         Self::default()
     }
 
+    /// Create an accumulator for stateful SSH stdout that starts with a ref advertisement.
+    pub fn new_ssh() -> Self {
+        Self {
+            advertisement: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
     /// Observe receive-pack stdout bytes without changing them.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if let Some(mut advertisement) = self.advertisement.take() {
+            advertisement.extend_from_slice(bytes);
+            let mut start = 0;
+            let mut done = false;
+            let mut malformed = false;
+            while advertisement.len() - start >= 4 {
+                let Some(length) = parse_hex4(&advertisement[start..start + 4]) else {
+                    malformed = true;
+                    break;
+                };
+                match length {
+                    0 => {
+                        start += 4;
+                        done = true;
+                        break;
+                    }
+                    1..=3 => {
+                        malformed = true;
+                        break;
+                    }
+                    length if usize::from(length) > MAX_LINE_LENGTH => {
+                        malformed = true;
+                        break;
+                    }
+                    length => {
+                        let length = usize::from(length);
+                        if advertisement.len() - start < length {
+                            break;
+                        }
+                        start += length;
+                    }
+                }
+            }
+            if !done && !malformed {
+                self.advertisement = Some(advertisement);
+                return;
+            }
+            if malformed {
+                return;
+            }
+            self.feed_packets(&advertisement[start..]);
+            return;
+        }
+        self.feed_packets(bytes);
+    }
+
+    fn feed_packets(&mut self, bytes: &[u8]) {
         let packets = self.outer.feed(bytes);
         for packet in packets {
             match packet {
@@ -470,6 +526,31 @@ mod tests {
             updates[1].outcome,
             RefOutcome::Rejected("locked by other".to_owned())
         );
+    }
+
+    #[test]
+    fn ssh_report_status_skips_ref_advertisement_across_chunks() {
+        let commands = [command("refs/heads/main")];
+        let mut stream = Vec::new();
+        stream.extend(pkt(
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\0report-status side-band-64k\n",
+        ));
+        stream.extend_from_slice(b"0000");
+        let mut inner = Vec::new();
+        inner.extend(pkt(b"unpack ok\n"));
+        inner.extend(pkt(b"ok refs/heads/main\n"));
+        inner.extend_from_slice(b"0000");
+        let mut band = vec![1_u8];
+        band.extend_from_slice(&inner);
+        stream.extend(pkt(&band));
+        stream.extend_from_slice(b"0000");
+
+        let mut report = ReportStatus::new_ssh();
+        for chunk in stream.chunks(2) {
+            report.feed(chunk);
+        }
+        assert!(!report.unpack_failed());
+        assert_eq!(report.updates(&commands)[0].outcome, RefOutcome::Accepted);
     }
 
     #[test]

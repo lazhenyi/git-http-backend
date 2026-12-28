@@ -299,6 +299,7 @@ async fn run_transfer(
     let mut stdout_buffer = vec![0_u8; 16 * 1024];
     let mut first_sent = false;
     let mut input_pending = true;
+    let mut input_incomplete = false;
     let mut timed_out = false;
     let mut client_gone = false;
     let mut input_error: Option<InputError> = None;
@@ -347,7 +348,8 @@ async fn run_transfer(
                         input_error = Some(error);
                         break;
                     }
-                    Ok(StdinOutcome::Complete) | Ok(StdinOutcome::WriteFailed) | Err(_) => {}
+                    Ok(StdinOutcome::Complete) => {}
+                    Ok(StdinOutcome::WriteFailed) | Err(_) => input_incomplete = true,
                 }
             }
         }
@@ -407,8 +409,11 @@ async fn run_transfer(
     // Check for an already completed input outcome before stopping the stdin task.
     if input_pending {
         use futures_util::FutureExt;
-        if let Some(Ok(StdinOutcome::InputError(error))) = (&mut stdin_receiver).now_or_never() {
-            input_error = Some(error);
+        match (&mut stdin_receiver).now_or_never() {
+            Some(Ok(StdinOutcome::InputError(error))) => input_error = Some(error),
+            Some(Ok(StdinOutcome::Complete)) => {}
+            Some(Ok(StdinOutcome::WriteFailed)) | Some(Err(_)) => input_incomplete = true,
+            None => input_incomplete = true,
         }
     }
     input_abort.abort();
@@ -450,44 +455,55 @@ async fn run_transfer(
         );
     }
 
-    if let Some(receive) = receive {
-        let commands: Vec<RefCommand> = input_observer
-            .as_ref()
-            .map(|observer| {
-                observer
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .commands()
-                    .to_vec()
-            })
-            .unwrap_or_default();
-        let report = output_observer.take().unwrap_or_default();
-        let updates = report.updates(&commands);
-        let exit_code = status.code();
-        let push_success = exit_code == Some(0) && !report.unpack_failed();
-        if !report.sideband_errors().is_empty() {
-            debug!(
-                errors = ?report.sideband_errors(),
-                "git receive-pack sideband errors"
-            );
-        }
-        let event = PushEvent {
-            owner: receive.owner.clone(),
-            repository: receive.repository.clone(),
-            repo_path: receive.repo_path.clone(),
-            principal: receive.principal.clone(),
-            success: push_success,
-            exit_code,
-            updates,
-        };
-        let hooks = receive.hooks.clone();
-        let hook_future = hooks.after_push(&event);
-        let hook_result = match deadline {
-            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                Some(remaining) => match tokio::time::timeout(remaining, hook_future).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        warn!("after_push hook timed out");
+    let commands: Vec<RefCommand> = input_observer
+        .as_ref()
+        .map(|observer| {
+            observer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .commands()
+                .to_vec()
+        })
+        .unwrap_or_default();
+    if !input_incomplete && !commands.is_empty() {
+        if let Some(receive) = receive {
+            let report = output_observer.take().unwrap_or_default();
+            let updates = report.updates(&commands);
+            let exit_code = status.code();
+            let push_success = exit_code == Some(0) && !report.unpack_failed();
+            if !report.sideband_errors().is_empty() {
+                debug!(
+                    errors = ?report.sideband_errors(),
+                    "git receive-pack sideband errors"
+                );
+            }
+            let event = PushEvent {
+                owner: receive.owner.clone(),
+                repository: receive.repository.clone(),
+                repo_path: receive.repo_path.clone(),
+                principal: receive.principal.clone(),
+                success: push_success,
+                exit_code,
+                updates,
+            };
+            let hooks = receive.hooks.clone();
+            let hook_future = hooks.after_push(&event);
+            let hook_result = match deadline {
+                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                    Some(remaining) => match tokio::time::timeout(remaining, hook_future).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            warn!("after_push hook timed out");
+                            if first_sent {
+                                let _ = sender.try_send(Err(GitHttpError::RequestTimeout));
+                            } else {
+                                send_first_error(&mut first_sender, GitHttpError::RequestTimeout);
+                            }
+                            drop(receive);
+                            return;
+                        }
+                    },
+                    None => {
                         if first_sent {
                             let _ = sender.try_send(Err(GitHttpError::RequestTimeout));
                         } else {
@@ -497,22 +513,13 @@ async fn run_transfer(
                         return;
                     }
                 },
-                None => {
-                    if first_sent {
-                        let _ = sender.try_send(Err(GitHttpError::RequestTimeout));
-                    } else {
-                        send_first_error(&mut first_sender, GitHttpError::RequestTimeout);
-                    }
-                    drop(receive);
-                    return;
-                }
-            },
-            None => hook_future.await,
-        };
-        if let Err(hook_error) = hook_result {
-            warn!(error = %hook_error, "after_push hook failed");
+                None => hook_future.await,
+            };
+            if let Err(hook_error) = hook_result {
+                warn!(error = %hook_error, "after_push hook failed");
+            }
+            drop(receive);
         }
-        drop(receive);
     }
 
     if first_sent {

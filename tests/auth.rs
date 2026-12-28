@@ -1,7 +1,11 @@
 mod common;
 
+use async_trait::async_trait;
 use common::*;
-use git_http_backend::auth::GitAccess;
+use git_http_backend::auth::{
+    GitAccess, GitAuthOutcome, GitAuthorizationContext, GitAuthorizer, GitPrincipal,
+};
+use std::sync::{Arc, Mutex};
 
 #[actix_web::test]
 async fn basic_bearer_and_custom_authenticator_outcomes() {
@@ -181,5 +185,100 @@ async fn read_only_auth_rejects_receive_discovery_and_allows_dumb_read() {
     status_is(&dumb, 200);
 
     assert_eq!(auth.accesses(), vec![GitAccess::Write, GitAccess::Read]);
+    server.stop().await;
+}
+
+struct RecordingAuthorizer {
+    contexts: Mutex<Vec<(GitAccess, String, String)>>,
+}
+
+impl RecordingAuthorizer {
+    fn new() -> Self {
+        Self {
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn contexts(&self) -> Vec<(GitAccess, String, String)> {
+        self.contexts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl GitAuthorizer for RecordingAuthorizer {
+    async fn authorize(&self, context: &GitAuthorizationContext<'_>) -> GitAuthOutcome {
+        self.contexts.lock().unwrap().push((
+            context.access,
+            context.route.base_path.clone(),
+            context.principal.name.clone(),
+        ));
+        if context.access == GitAccess::Write {
+            GitAuthOutcome::Forbidden
+        } else {
+            GitAuthOutcome::Allowed(context.principal.clone())
+        }
+    }
+}
+
+#[actix_web::test]
+async fn custom_authorizer_controls_http_access_after_authentication() {
+    let temp = tempfile::tempdir().unwrap();
+    push_repo(temp.path(), "test", "test.git");
+    let authorizer = Arc::new(RecordingAuthorizer::new());
+    let server = start_server(Template::new(temp.path()).with_authorizer(authorizer.clone())).await;
+
+    let read = request(
+        &server.addr,
+        "GET",
+        "/test/test.git/info/refs?service=git-upload-pack",
+        &[],
+        None,
+    )
+    .await;
+    status_is(&read, 200);
+
+    let write = request(
+        &server.addr,
+        "GET",
+        "/test/test.git/info/refs?service=git-receive-pack",
+        &[],
+        None,
+    )
+    .await;
+    status_is(&write, 403);
+    assert_eq!(
+        write.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert!(!write.text().contains("secret"));
+
+    let lfs_body = format!(
+        r#"{{"operation":"upload","objects":[{{"oid":"{}","size":1}}]}}"#,
+        "a".repeat(64)
+    );
+    let lfs_upload = request(
+        &server.addr,
+        "POST",
+        "/test/test.git/info/lfs/objects/batch",
+        &[("Content-Type", "application/vnd.git-lfs+json")],
+        Some(lfs_body.as_bytes()),
+    )
+    .await;
+    status_is(&lfs_upload, 403);
+    assert_eq!(
+        lfs_upload.header("content-type"),
+        Some("application/vnd.git-lfs+json; charset=utf-8")
+    );
+
+    let recorded = authorizer.contexts();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].0, GitAccess::Read);
+    assert_eq!(recorded[0].1, "/test/test.git");
+    assert_eq!(recorded[0].2, GitPrincipal::anonymous().name);
+    assert_eq!(recorded[1].0, GitAccess::Write);
+    assert_eq!(recorded[1].1, "/test/test.git");
+    assert_eq!(recorded[2].0, GitAccess::Write);
+    assert_eq!(recorded[2].1, "/test/test.git");
+
     server.stop().await;
 }

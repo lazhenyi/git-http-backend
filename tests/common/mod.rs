@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use git_http_backend::actix_git_router;
 use git_http_backend::auth::{
-    GitAccess, GitAuthContext, GitAuthOutcome, GitAuthenticator, GitPrincipal,
+    GitAccess, GitAuthContext, GitAuthOutcome, GitAuthenticator, GitAuthorizer, GitPrincipal,
 };
 use git_http_backend::config::GitHttpOptions;
 use git_http_backend::hooks::{GitPushHooks, PushEvent};
@@ -42,6 +42,7 @@ pub struct Template {
     root: PathBuf,
     options: GitHttpOptions,
     auth: Arc<dyn GitAuthenticator>,
+    authorizer: Arc<dyn GitAuthorizer>,
     lfs: Arc<dyn LfsStore>,
     hooks: Arc<dyn GitPushHooks>,
     locks: PushLockManager,
@@ -55,6 +56,7 @@ impl Template {
             root,
             options: app.options,
             auth: app.authenticator,
+            authorizer: app.authorizer,
             lfs: app.lfs_store,
             hooks: app.push_hooks,
             locks: app.push_locks,
@@ -83,6 +85,11 @@ impl Template {
         self
     }
 
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn GitAuthorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
+    }
+
     pub fn with_lfs(mut self, lfs: Arc<dyn LfsStore>) -> Self {
         self.lfs = lfs;
         self
@@ -104,6 +111,7 @@ impl Template {
         })
         .with_options(self.options.clone())
         .with_authenticator(Arc::clone(&self.auth))
+        .with_authorizer(Arc::clone(&self.authorizer))
         .with_lfs_store(Arc::clone(&self.lfs))
         .with_push_hooks(Arc::clone(&self.hooks))
         .with_push_locks(self.locks.clone())

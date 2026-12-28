@@ -21,6 +21,7 @@ async fn cli_binds_configured_addr_and_port() {
             "127.0.0.1",
             "--port",
             &port.to_string(),
+            "--no-ssh",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

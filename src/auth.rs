@@ -4,6 +4,7 @@ use actix_web::http::header::{HeaderMap, AUTHORIZATION};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use std::collections::BTreeMap;
 
 /// Supported HTTP authorization schemes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +151,91 @@ pub struct AllowAnonymous;
 impl GitAuthenticator for AllowAnonymous {
     async fn authenticate(&self, _context: &GitAuthContext<'_>) -> GitAuthOutcome {
         GitAuthOutcome::Allowed(GitPrincipal::anonymous())
+    }
+}
+
+/// Context passed to authorization checks after authentication succeeds.
+#[derive(Debug)]
+pub struct GitAuthorizationContext<'a> {
+    /// Authenticated principal.
+    pub principal: &'a GitPrincipal,
+    /// Parsed route.
+    pub route: &'a GitRoute,
+    /// Required access level.
+    pub access: GitAccess,
+}
+
+/// Pluggable authorization hook applied to every authenticated HTTP or SSH request.
+#[async_trait]
+pub trait GitAuthorizer: Send + Sync {
+    /// Decide whether the principal may perform the requested access.
+    async fn authorize(&self, context: &GitAuthorizationContext<'_>) -> GitAuthOutcome;
+}
+
+/// Default authorizer that allows every authenticated principal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AllowAllAuthorizer;
+
+#[async_trait]
+impl GitAuthorizer for AllowAllAuthorizer {
+    async fn authorize(&self, context: &GitAuthorizationContext<'_>) -> GitAuthOutcome {
+        GitAuthOutcome::Allowed(context.principal.clone())
+    }
+}
+
+/// Context passed to SSH public-key authentication.
+#[derive(Debug)]
+pub struct SshAuthContext<'a> {
+    /// SSH username supplied by the client.
+    pub username: &'a str,
+    /// SHA-256 fingerprint of the offered public key.
+    pub fingerprint: &'a str,
+    /// Offered public key in OpenSSH format (`key-type base64`).
+    pub public_key: &'a str,
+}
+
+/// Pluggable SSH public-key authenticator.
+#[async_trait]
+pub trait SshAuthenticator: Send + Sync {
+    /// Authenticate an offered SSH public key.
+    async fn authenticate(&self, context: &SshAuthContext<'_>) -> GitAuthOutcome;
+}
+
+/// Context passed to SSH LFS token issuance.
+#[derive(Debug)]
+pub struct SshLfsContext<'a> {
+    /// Authenticated principal.
+    pub principal: &'a GitPrincipal,
+    /// Parsed repository route.
+    pub route: &'a GitRoute,
+    /// LFS operation access level (`Read` for download, `Write` for upload).
+    pub access: GitAccess,
+}
+
+/// Additional headers and expiry returned by an SSH LFS token issuer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshLfsToken {
+    /// HTTP headers the LFS client must send, for example `Authorization`.
+    pub header: BTreeMap<String, String>,
+    /// Optional RFC 3339 UTC expiry timestamp.
+    pub expires_at: Option<String>,
+}
+
+/// Pluggable issuer for SSH `git-lfs-authenticate` responses.
+#[async_trait]
+pub trait SshLfsTokenIssuer: Send + Sync {
+    /// Build credentials for an authorized SSH LFS session.
+    async fn issue(&self, context: &SshLfsContext<'_>) -> Result<SshLfsToken, GitAuthOutcome>;
+}
+
+/// Default issuer that returns no extra headers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnonymousSshLfsTokenIssuer;
+
+#[async_trait]
+impl SshLfsTokenIssuer for AnonymousSshLfsTokenIssuer {
+    async fn issue(&self, _context: &SshLfsContext<'_>) -> Result<SshLfsToken, GitAuthOutcome> {
+        Ok(SshLfsToken::default())
     }
 }
 

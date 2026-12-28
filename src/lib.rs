@@ -13,6 +13,8 @@ pub mod hooks;
 pub mod lfs;
 /// Push serialization locks.
 pub mod locks;
+/// SSH transport, system authentication, and SSH LFS support.
+pub mod ssh;
 
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -20,8 +22,11 @@ use std::sync::Arc;
 
 pub use actix::handler::ActixGitHttp;
 pub use actix::router as actix_git_router;
-use auth::{AllowAnonymous, GitAuthenticator};
-use config::GitHttpOptions;
+use auth::{
+    AllowAllAuthorizer, AllowAnonymous, AnonymousSshLfsTokenIssuer, GitAuthenticator,
+    GitAuthorizer, SshAuthenticator, SshLfsTokenIssuer,
+};
+use config::{GitHttpOptions, SshConfig};
 use hooks::{GitPushHooks, NoopPushHooks};
 use lfs::{FsLfsStore, LfsStore};
 use locks::PushLockManager;
@@ -37,9 +42,29 @@ pub trait GitConfig: Send + Sync {
         GitHttpOptions::default()
     }
 
-    /// Authentication and authorization provider.
+    /// Authentication provider.
     fn authenticator(&self) -> Arc<dyn GitAuthenticator> {
         Arc::new(AllowAnonymous)
+    }
+
+    /// Authorization provider applied after authentication.
+    fn authorizer(&self) -> Arc<dyn GitAuthorizer> {
+        Arc::new(AllowAllAuthorizer)
+    }
+
+    /// SSH server options.
+    fn ssh_config(&self) -> SshConfig {
+        SshConfig::default()
+    }
+
+    /// SSH public-key authentication provider.
+    fn ssh_authenticator(&self) -> Arc<dyn SshAuthenticator> {
+        Arc::new(ssh::SystemSshAuthenticator::default())
+    }
+
+    /// SSH LFS authentication response token issuer.
+    fn ssh_lfs_token_issuer(&self) -> Arc<dyn SshLfsTokenIssuer> {
+        Arc::new(AnonymousSshLfsTokenIssuer)
     }
 
     /// LFS object and lock storage.
@@ -66,6 +91,14 @@ pub struct GitHttpApp<T> {
     pub options: GitHttpOptions,
     /// Authentication provider.
     pub authenticator: Arc<dyn GitAuthenticator>,
+    /// Authorization provider.
+    pub authorizer: Arc<dyn GitAuthorizer>,
+    /// SSH server options.
+    pub ssh_config: SshConfig,
+    /// SSH public-key authenticator.
+    pub ssh_authenticator: Arc<dyn SshAuthenticator>,
+    /// SSH LFS token issuer.
+    pub ssh_lfs_token_issuer: Arc<dyn SshLfsTokenIssuer>,
     /// LFS storage.
     pub lfs_store: Arc<dyn LfsStore>,
     /// Push hooks.
@@ -78,7 +111,25 @@ impl<T> std::fmt::Debug for GitHttpApp<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GitHttpApp")
             .field("options", &self.options)
+            .field("ssh_config", &self.ssh_config)
             .finish_non_exhaustive()
+    }
+}
+
+impl<T: Clone> Clone for GitHttpApp<T> {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            options: self.options.clone(),
+            authenticator: Arc::clone(&self.authenticator),
+            authorizer: Arc::clone(&self.authorizer),
+            ssh_config: self.ssh_config.clone(),
+            ssh_authenticator: Arc::clone(&self.ssh_authenticator),
+            ssh_lfs_token_issuer: Arc::clone(&self.ssh_lfs_token_issuer),
+            lfs_store: Arc::clone(&self.lfs_store),
+            push_hooks: Arc::clone(&self.push_hooks),
+            push_locks: self.push_locks.clone(),
+        }
     }
 }
 
@@ -87,6 +138,10 @@ impl<T: GitConfig> GitHttpApp<T> {
     pub fn new(config: T) -> Self {
         let options = config.options();
         let authenticator = config.authenticator();
+        let authorizer = config.authorizer();
+        let ssh_config = config.ssh_config();
+        let ssh_authenticator = config.ssh_authenticator();
+        let ssh_lfs_token_issuer = config.ssh_lfs_token_issuer();
         let lfs_store = config.lfs_store();
         let push_hooks = config.push_hooks();
         let push_locks = config.push_locks();
@@ -94,6 +149,10 @@ impl<T: GitConfig> GitHttpApp<T> {
             config,
             options,
             authenticator,
+            authorizer,
+            ssh_config,
+            ssh_authenticator,
+            ssh_lfs_token_issuer,
             lfs_store,
             push_hooks,
             push_locks,
@@ -109,6 +168,30 @@ impl<T: GitConfig> GitHttpApp<T> {
     /// Replace the authenticator.
     pub fn with_authenticator(mut self, auth: Arc<dyn GitAuthenticator>) -> Self {
         self.authenticator = auth;
+        self
+    }
+
+    /// Replace the authorization provider.
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn GitAuthorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
+    }
+
+    /// Replace SSH server options.
+    pub fn with_ssh_config(mut self, config: SshConfig) -> Self {
+        self.ssh_config = config;
+        self
+    }
+
+    /// Replace the SSH public-key authenticator.
+    pub fn with_ssh_authenticator(mut self, auth: Arc<dyn SshAuthenticator>) -> Self {
+        self.ssh_authenticator = auth;
+        self
+    }
+
+    /// Replace the SSH LFS token issuer.
+    pub fn with_ssh_lfs_token_issuer(mut self, issuer: Arc<dyn SshLfsTokenIssuer>) -> Self {
+        self.ssh_lfs_token_issuer = issuer;
         self
     }
 
@@ -132,7 +215,8 @@ impl<T: GitConfig> GitHttpApp<T> {
 
     /// Validate the configured options.
     pub fn validate(&self) -> Result<(), String> {
-        self.options.validate()
+        self.options.validate()?;
+        self.ssh_config.validate()
     }
 }
 
@@ -148,6 +232,22 @@ impl<T: GitConfig> GitConfig for GitHttpApp<T> {
 
     fn authenticator(&self) -> Arc<dyn GitAuthenticator> {
         Arc::clone(&self.authenticator)
+    }
+
+    fn authorizer(&self) -> Arc<dyn GitAuthorizer> {
+        Arc::clone(&self.authorizer)
+    }
+
+    fn ssh_config(&self) -> SshConfig {
+        self.ssh_config.clone()
+    }
+
+    fn ssh_authenticator(&self) -> Arc<dyn SshAuthenticator> {
+        Arc::clone(&self.ssh_authenticator)
+    }
+
+    fn ssh_lfs_token_issuer(&self) -> Arc<dyn SshLfsTokenIssuer> {
+        Arc::clone(&self.ssh_lfs_token_issuer)
     }
 
     fn lfs_store(&self) -> Arc<dyn LfsStore> {

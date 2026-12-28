@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use git_http_backend::auth::GitAccess;
 use git_http_backend::config::GitHttpOptions;
-use git_http_backend::lfs::FsLfsStore;
+use git_http_backend::lfs::{FsLfsStore, OpenDalLfsStore};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -693,6 +693,55 @@ async fn lock_lifecycle_list_verify_unlock_and_persistence() {
 
     let remaining: Value = serde_json::from_slice(&std::fs::read(&locks_file).unwrap()).unwrap();
     assert!(remaining.as_array().unwrap().is_empty());
+
+    server.stop().await;
+}
+
+#[actix_web::test]
+async fn opendal_local_store_roundtrip_over_http() {
+    let temp = tempfile::tempdir().unwrap();
+    push_repo(temp.path(), "test", "test.git");
+    let store = Arc::new(
+        OpenDalLfsStore::local(temp.path().join("opendal-lfs")).expect("local OpenDAL store"),
+    );
+    let server = start_server(Template::new(temp.path()).with_lfs(store)).await;
+    let content = b"opendal local lfs content";
+    let oid = sha256_hex(content);
+    let base = "/test/test.git/info/lfs/objects";
+
+    let put = request(
+        &server.addr,
+        "PUT",
+        &format!("{base}/{oid}"),
+        &[("Content-Type", "application/octet-stream")],
+        Some(content),
+    )
+    .await;
+    status_is(&put, 200);
+    assert_eq!(put.json()["oid"], oid);
+    assert_eq!(put.json()["size"], content.len());
+
+    let reupload = request(
+        &server.addr,
+        "PUT",
+        &format!("{base}/{oid}"),
+        &[("Content-Type", "application/octet-stream")],
+        Some(content),
+    )
+    .await;
+    status_is(&reupload, 200);
+
+    let get = request(&server.addr, "GET", &format!("{base}/{oid}"), &[], None).await;
+    status_is(&get, 200);
+    assert_eq!(get.body, content);
+
+    let head = request(&server.addr, "HEAD", &format!("{base}/{oid}"), &[], None).await;
+    status_is(&head, 200);
+    let expected_length = content.len().to_string();
+    assert_eq!(
+        head.header("content-length"),
+        Some(expected_length.as_str())
+    );
 
     server.stop().await;
 }

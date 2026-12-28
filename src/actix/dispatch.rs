@@ -8,7 +8,10 @@ use crate::actix::smart_http::{
     handle_info_refs, handle_receive_pack, handle_upload_pack, resolve_repository,
 };
 use crate::actix::static_files::serve_dumb;
-use crate::auth::{GitAccess, GitAuthContext, GitAuthOutcome, GitCredentials, GitPrincipal};
+use crate::auth::{
+    GitAccess, GitAuthContext, GitAuthOutcome, GitAuthorizationContext, GitCredentials,
+    GitPrincipal,
+};
 use crate::config::GitHttpOptions;
 use crate::GitConfig;
 use actix_web::http::header::HeaderMap;
@@ -43,7 +46,18 @@ pub(crate) async fn authorize<T: GitConfig>(
         credentials: credentials.as_ref(),
     };
     match state.authenticator().authenticate(&context).await {
-        GitAuthOutcome::Allowed(principal) => Ok(principal),
+        GitAuthOutcome::Allowed(principal) => {
+            let authorization = GitAuthorizationContext {
+                principal: &principal,
+                route,
+                access,
+            };
+            match state.authorizer().authorize(&authorization).await {
+                GitAuthOutcome::Allowed(principal) => Ok(principal),
+                GitAuthOutcome::Unauthenticated => Err(GitHttpError::Unauthorized),
+                GitAuthOutcome::Forbidden => Err(GitHttpError::Forbidden),
+            }
+        }
         GitAuthOutcome::Unauthenticated => Err(GitHttpError::Unauthorized),
         GitAuthOutcome::Forbidden => Err(GitHttpError::Forbidden),
     }
