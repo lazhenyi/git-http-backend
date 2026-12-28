@@ -2,10 +2,10 @@ mod common;
 
 use common::*;
 use git_http_backend::config::GitHttpOptions;
-use git_http_backend::hooks::RefOutcome;
-use std::sync::Arc;
+use git_http_backend::hooks::{GitPushHooks, PushEvent, RefOutcome};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const EMPTY_PACK: &[u8] = &[
@@ -221,6 +221,163 @@ async fn rejected_ref_is_reported_and_hook_failure_does_not_fail_push() {
     assert!(events[0].success);
     assert_eq!(events[0].updates[0].outcome, RefOutcome::Accepted);
     server.stop().await;
+}
+
+// Record entry before blocking so the tests can distinguish a timed-out
+// hook from a hook that was never invoked.
+#[derive(Default)]
+struct PendingPushHooks {
+    events: Mutex<Vec<PushEvent>>,
+}
+
+#[async_trait::async_trait]
+impl GitPushHooks for PendingPushHooks {
+    async fn after_push(
+        &self,
+        event: &PushEvent,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.events.lock().unwrap().push(event.clone());
+        std::future::pending().await
+    }
+}
+
+#[actix_web::test]
+async fn after_push_timeout_preserves_successful_git_push() {
+    let temp = tempfile::tempdir().unwrap();
+    let bare = init_bare(temp.path(), "test", "test.git");
+    let work = tempfile::tempdir().unwrap();
+    let commit = init_work(work.path(), "file.txt", "content");
+    let hooks = Arc::new(PendingPushHooks::default());
+    let options = GitHttpOptions {
+        request_timeout: Some(Duration::from_secs(5)),
+        ..GitHttpOptions::default()
+    };
+    let server = start_server(
+        Template::new(temp.path())
+            .with_options(options)
+            .with_hooks(hooks.clone()),
+    )
+    .await;
+
+    let push = git_push(
+        &server.url("/test/test.git"),
+        work.path(),
+        "HEAD:refs/heads/main",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        git_ok(&[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main"
+        ]),
+        commit
+    );
+    {
+        let events = hooks.events.lock().unwrap();
+        assert_eq!(events.len(), 1, "hook must have started");
+        assert!(events[0].success);
+        assert_eq!(events[0].updates[0].outcome, RefOutcome::Accepted);
+    }
+    assert_git_success(&push, "push with timed-out after_push hook");
+    server.stop().await;
+}
+
+async fn assert_after_push_timeout_preserves_http_response(report_status: bool) {
+    // A deletion needs no new objects, and can be sent with or without
+    // report-status to cover both streamed and empty HTTP responses.
+    let temp = tempfile::tempdir().unwrap();
+    let (bare, commit) = push_repo(temp.path(), "test", "test.git");
+    git_ok(&[
+        "--git-dir",
+        bare.to_str().unwrap(),
+        "update-ref",
+        "refs/heads/other",
+        &commit,
+    ]);
+    let hooks = Arc::new(PendingPushHooks::default());
+    let options = GitHttpOptions {
+        request_timeout: Some(Duration::from_secs(5)),
+        ..GitHttpOptions::default()
+    };
+    let server = start_server(
+        Template::new(temp.path())
+            .with_options(options)
+            .with_hooks(hooks.clone()),
+    )
+    .await;
+    let capability = if report_status { "report-status" } else { "" };
+    let zero = "0".repeat(commit.len());
+    let command = format!("{commit} {zero} refs/heads/other\0{capability}\n");
+    let mut body = pkt_line(command.as_bytes());
+    body.extend_from_slice(b"0000");
+    body.extend_from_slice(EMPTY_PACK);
+
+    let mut stream = TcpStream::connect(&server.addr).await.unwrap();
+    let head = format!(
+            "POST /test/test.git/git-receive-pack HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server.addr, body.len()
+        );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut response))
+        .await
+        .expect("timed out reading response")
+        .expect("read response");
+
+    let deleted = git_cmd(vec![
+        "--git-dir".to_owned(),
+        bare.to_str().unwrap().to_owned(),
+        "show-ref".to_owned(),
+        "--verify".to_owned(),
+        "--quiet".to_owned(),
+        "refs/heads/other".to_owned(),
+    ])
+    .await;
+    assert_eq!(deleted.status.code(), Some(1), "ref must be deleted");
+    {
+        let events = hooks.events.lock().unwrap();
+        assert_eq!(events.len(), 1, "hook must have started");
+        assert!(events[0].success);
+        assert_eq!(events[0].updates[0].new_oid, zero);
+    }
+
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP headers");
+    let headers = String::from_utf8_lossy(&response[..header_end]);
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+    let response_body = &response[header_end + 4..];
+    if report_status {
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"));
+        assert!(response_body
+            .windows(b"ok refs/heads/other".len())
+            .any(|part| part == b"ok refs/heads/other"));
+        assert!(
+            response_body.ends_with(b"0\r\n\r\n"),
+            "truncated chunked response: {response_body:?}"
+        );
+    } else {
+        assert!(response_body.is_empty(), "unexpected response body");
+    }
+    server.stop().await;
+}
+
+#[actix_web::test]
+async fn after_push_timeout_finishes_streamed_http_response() {
+    assert_after_push_timeout_preserves_http_response(true).await;
+}
+
+#[actix_web::test]
+async fn after_push_timeout_finishes_empty_http_response() {
+    assert_after_push_timeout_preserves_http_response(false).await;
 }
 
 #[actix_web::test]
