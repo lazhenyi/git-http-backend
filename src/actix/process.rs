@@ -487,36 +487,23 @@ async fn run_transfer(
                 updates,
             };
             let hooks = receive.hooks.clone();
-            let hook_future = hooks.after_push(&event);
-            let hook_result = match deadline {
-                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                    Some(remaining) => match tokio::time::timeout(remaining, hook_future).await {
-                        Ok(result) => result,
-                        Err(_) => {
-                            warn!("after_push hook timed out");
-                            if first_sent {
-                                let _ = sender.try_send(Err(GitHttpError::RequestTimeout));
-                            } else {
-                                send_first_error(&mut first_sender, GitHttpError::RequestTimeout);
-                            }
-                            drop(receive);
-                            return;
-                        }
-                    },
-                    None => {
-                        if first_sent {
-                            let _ = sender.try_send(Err(GitHttpError::RequestTimeout));
-                        } else {
-                            send_first_error(&mut first_sender, GitHttpError::RequestTimeout);
-                        }
-                        drop(receive);
-                        return;
-                    }
-                },
-                None => hook_future.await,
+            // The transfer has finished. Bound the observational hook by the
+            // remaining request budget, but preserve the actual Git result.
+            let hook = async {
+                if let Err(hook_error) = hooks.after_push(&event).await {
+                    warn!(error = %hook_error, "after_push hook failed");
+                }
             };
-            if let Err(hook_error) = hook_result {
-                warn!(error = %hook_error, "after_push hook failed");
+            match deadline {
+                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                    Some(remaining) => {
+                        if tokio::time::timeout(remaining, hook).await.is_err() {
+                            warn!("after_push hook timed out");
+                        }
+                    }
+                    None => warn!("after_push hook skipped: request deadline elapsed"),
+                },
+                None => hook.await,
             }
             drop(receive);
         }
