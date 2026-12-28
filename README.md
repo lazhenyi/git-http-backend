@@ -260,6 +260,26 @@ fn with_opendal_lfs<C: GitConfig>(config: C) -> Result<GitHttpApp<C>, Box<dyn st
 
 Smart HTTP and SSH receive-pack requests acquire a per-repository push lock (waiting up to `GitHttpOptions::push_lock_wait`), then invoke `GitPushHooks::after_push` after the transfer with ref update outcomes. Hook failures are logged and do not change an already-completed push response.
 
+## Examples
+
+Runnable examples live in `examples/`:
+
+- `http_server.rs`: HTTP Smart/dumb Git and LFS server with a custom token authenticator/authorizer and optional `OpenDAL` local LFS storage.
+
+  ```shell
+  GIT_ROOT=repos LFS_DIR=lfs-data GIT_TOKEN=dev-token \
+    cargo run --example http_server
+  ```
+
+- `ssh_server.rs`: Git over SSH with system `authorized_keys` authentication and a pluggable `git-lfs-authenticate` token issuer.
+
+  ```shell
+  GIT_ROOT=repos SSH_AUTHORIZED_KEYS="$HOME/.ssh/authorized_keys" \
+    LFS_BASE_URL=http://127.0.0.1:8080 cargo run --example ssh_server
+  ```
+
+CI runs formatting, Clippy, example compilation, tests, and documentation tests on Linux and Windows in `.github/workflows/ci.yml`.
+
 ## Options
 
 `GitHttpOptions` controls authentication realm, HTTP request body size, idle/request/advertisement timeouts, LFS batch/lock limits, optional HTTP LFS base URL, and push lock wait time. `SshConfig` controls the separate SSH bind address/port, host key, accepted username, authentication/inactivity/keepalive/command timeouts, channel and command limits, and optional SSH LFS base URL. `GitHttpApp::validate()` validates both; invalid configuration returns a startup error from the CLI or `500` from a library request and logs the reason.
