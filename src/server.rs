@@ -32,13 +32,14 @@ pub async fn main() -> io::Result<()> {
             addr: args.addr,
         },
     };
+    let bind_addr = format!("{}:{}", config.config.addr, config.config.port);
     HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(config.clone()))
             .wrap(actix_web::middleware::Logger::default())
-            .configure(|x| actix_git_router::<ActixGitHttp>(x))
+            .configure(actix_git_router::<ActixGitHttp>)
     })
-    .bind("0.0.0.0:80")?
+    .bind(bind_addr)?
     .run()
     .await?;
     Ok(())

@@ -3,14 +3,16 @@ use crate::GitConfig;
 use async_trait::async_trait;
 use std::path::PathBuf;
 
-#[derive(Clone,Debug)]
+/// Default `GitConfig` implementation rooted at a local directory.
+#[derive(Clone, Debug)]
 pub struct ActixGitHttp {
+    /// Filesystem and CLI configuration.
     pub config: GitHttpConfig,
 }
 
 #[async_trait]
 impl GitConfig for ActixGitHttp {
     async fn rewrite(&self, path: String) -> PathBuf {
-        PathBuf::from(&self.config.root).join(path)
+        self.config.root.join(path.trim_start_matches('/'))
     }
 }

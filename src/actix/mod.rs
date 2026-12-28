@@ -1,66 +1,22 @@
-use crate::actix::get_text_file::get_text_file;
-use crate::actix::git_receive_pack::git_receive_pack;
-use crate::actix::git_upload_pack::git_upload_pack;
-use crate::actix::objects_info_packs::objects_info_packs;
-use crate::actix::objects_pack::objects_pack;
-use crate::actix::refs::info_refs;
 use crate::GitConfig;
-use actix_web::web::Data;
-use actix_web::{web, HttpRequest};
+use actix_web::web;
 
-/// Actix-web DataServer
+pub(crate) mod body;
+pub(crate) mod dispatch;
+pub mod error;
 pub mod handler;
+pub(crate) mod lfs_http;
+pub mod path;
+pub(crate) mod pktline;
+pub(crate) mod process;
+pub mod route;
+pub(crate) mod smart_http;
+pub(crate) mod static_files;
 
-/// get text file handler
-pub mod get_text_file;
-/// receive-pack handler
-pub mod git_receive_pack;
-/// upload-pack handler
-pub mod git_upload_pack;
-/// objects info packs handler
-pub mod objects_info_packs;
-/// refs handler
-pub mod refs;
-
-/// objects pack handler
-pub mod objects_pack;
-
-/// Actix-web Router Export
+/// Register the unified git HTTP resource.
 pub fn router<T>(cfg: &mut web::ServiceConfig)
 where
     T: GitConfig + 'static,
 {
-    cfg.service(
-        web::scope("/{namespace}/{repo}")
-            .route(
-                "/git-upload-pack",
-                web::to::<_, (HttpRequest, web::Payload, Data<T>)>(git_upload_pack),
-            )
-            .route(
-                "/git-receive-pack",
-                web::to::<_, (HttpRequest, web::Payload, Data<T>)>(git_receive_pack),
-            )
-            .route("info/refs", web::to::<_, (HttpRequest, Data<T>)>(info_refs))
-            .route("HEAD", web::to::<_, (HttpRequest, Data<T>)>(get_text_file))
-            .route(
-                "objects/info/alternates",
-                web::to::<_, (HttpRequest, Data<T>)>(get_text_file),
-            )
-            .route(
-                "objects/info/http-alternates",
-                web::to::<_, (HttpRequest, Data<T>)>(get_text_file),
-            )
-            .route(
-                "objects/info/packs",
-                web::to::<_, (HttpRequest, Data<T>)>(objects_info_packs),
-            )
-            .route(
-                "objects/info/{rest:.*}",
-                web::to::<_, (HttpRequest, Data<T>)>(get_text_file),
-            )
-            .route(
-                "objects/pack/{pack}",
-                web::to::<_, (HttpRequest, Data<T>)>(objects_pack),
-            ),
-    );
+    cfg.service(web::resource("/{namespace}/{repo}/{tail:.*}").to(dispatch::git_http::<T>));
 }
